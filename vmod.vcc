@@ -1,0 +1,14 @@
+# -----------------------------------------------------------------------
+# NOTE: varnish-rs 0.6 does NOT use .vcc files.  The #[varnish::vmod]
+# proc macro generates the VMOD JSON spec automatically from Rust code.
+#
+# This file is kept purely as human-readable documentation of the VCL
+# interface that the proc macro produces.  It is NOT consumed by the
+# build and can be deleted without consequence.
+# -----------------------------------------------------------------------
+
+$Module x402 3 "x402 on-chain payment verification"
+
+$Object manager(STRING rpc_url, STRING chain_id)
+
+$Method BOOL .verify(STRING payment_json, STRING requirements_json)

@@ -1,0 +1,17 @@
+[package]
+name = "vmod_x402"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.88"
+description = "Varnish VMOD for x402 payment verification"
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+varnish = "0.6"
+x402-types = "1.4"
+x402-chain-eip155 = { version = "1.4", features = ["facilitator"] }
+tokio = { version = "1", features = ["rt"] }
+serde_json = "1"
+url = "2"
