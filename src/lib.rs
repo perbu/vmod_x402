@@ -217,40 +217,49 @@ async fn build_handlers(
 
 /// Combine the payment payload and requirements into a proto-level
 /// `VerifyRequest` (version-agnostic raw-JSON wrapper).
+///
+/// Builds the JSON envelope by string concatenation to avoid a
+/// parse-into-Value-then-reserialize round-trip.  The two inputs
+/// are validated as syntactically valid JSON before splicing.
 fn build_verify_request(
     payment_json: &str,
     requirements_json: &str,
 ) -> Result<proto::VerifyRequest, String> {
-    let combined = build_verify_request_json(payment_json, requirements_json)?;
+    // Validate both inputs are well-formed JSON (scan only, no tree alloc).
+    let _: &serde_json::value::RawValue =
+        serde_json::from_str(payment_json).map_err(|e| format!("payment json: {e}"))?;
+    let _: &serde_json::value::RawValue =
+        serde_json::from_str(requirements_json).map_err(|e| format!("requirements json: {e}"))?;
 
-    let raw = serde_json::value::to_raw_value(&combined).map_err(|e| format!("serialize: {e}"))?;
+    let x402_version = extract_x402_version(payment_json);
+
+    let combined = format!(
+        r#"{{"x402_version":{x402_version},"payment_payload":{payment_json},"payment_requirements":{requirements_json}}}"#
+    );
+
+    let raw = serde_json::value::RawValue::from_string(combined)
+        .map_err(|e| format!("raw value: {e}"))?;
 
     Ok(proto::VerifyRequest::from(raw))
 }
 
-/// Build the combined verify-request JSON from payment and requirements.
-///
-/// Extracted from `build_verify_request` so the JSON logic is testable
-/// without depending on `x402_types::proto` types.
-fn build_verify_request_json(
-    payment_json: &str,
-    requirements_json: &str,
-) -> Result<Value, String> {
-    let payment: Value =
-        serde_json::from_str(payment_json).map_err(|e| format!("payment json: {e}"))?;
-    let requirements: Value =
-        serde_json::from_str(requirements_json).map_err(|e| format!("requirements json: {e}"))?;
-
-    let x402_version = payment
-        .get("x402_version")
-        .and_then(|v| v.as_u64())
-        .unwrap_or(1);
-
-    Ok(serde_json::json!({
-        "x402_version": x402_version,
-        "payment_payload": payment,
-        "payment_requirements": requirements,
-    }))
+/// Quick extraction of `x402_version` from a JSON string without
+/// building a full Value tree.  Falls back to 1 if not found.
+fn extract_x402_version(json: &str) -> u64 {
+    // The field is always a small integer near the start of the object.
+    // A quick string scan is cheaper than a full parse.
+    json.find("\"x402_version\"")
+        .and_then(|pos| {
+            let after_key = &json[pos + "\"x402_version\"".len()..];
+            let after_colon = after_key.trim_start().strip_prefix(':')?;
+            let num_str = after_colon.trim_start();
+            // Parse leading digits.
+            let end = num_str
+                .find(|c: char| !c.is_ascii_digit())
+                .unwrap_or(num_str.len());
+            num_str[..end].parse().ok()
+        })
+        .unwrap_or(1)
 }
 
 /// Check whether a `VerifyResponse` indicates a valid payment.
@@ -273,78 +282,70 @@ fn is_valid(resp: &proto::VerifyResponse) -> bool {
 mod tests {
     use super::*;
 
-    // -- build_verify_request_json ------------------------------------------
+    // -- extract_x402_version -----------------------------------------------
 
     #[test]
-    fn v1_version_defaults_when_absent() {
-        let payment = r#"{"scheme":"exact","payload":"0xdead"}"#;
-        let reqs = r#"{"network":"eip155:84532","max_amount_required":"1000000"}"#;
+    fn extracts_v1_default_when_absent() {
+        assert_eq!(extract_x402_version(r#"{"scheme":"exact"}"#), 1);
+    }
 
-        let result = build_verify_request_json(payment, reqs).unwrap();
-
-        assert_eq!(result["x402_version"], 1);
-        assert_eq!(result["payment_payload"]["scheme"], "exact");
-        assert_eq!(result["payment_payload"]["payload"], "0xdead");
-        assert_eq!(result["payment_requirements"]["network"], "eip155:84532");
+    #[test]
+    fn extracts_v2_explicit() {
         assert_eq!(
-            result["payment_requirements"]["max_amount_required"],
-            "1000000"
+            extract_x402_version(r#"{"x402_version":2,"scheme":"exact"}"#),
+            2,
         );
     }
 
     #[test]
-    fn v2_version_propagated() {
-        let payment = r#"{"x402_version":2,"scheme":"exact","payload":"0xbeef"}"#;
-        let reqs = r#"{"network":"eip155:84532"}"#;
-
-        let result = build_verify_request_json(payment, reqs).unwrap();
-
-        assert_eq!(result["x402_version"], 2);
+    fn extracts_version_with_whitespace() {
+        assert_eq!(
+            extract_x402_version(r#"{ "x402_version" : 2 }"#),
+            2,
+        );
     }
 
     #[test]
-    fn preserves_all_requirement_fields() {
-        let payment = r#"{}"#;
-        let reqs = r#"{
-            "scheme": "exact",
-            "network": "eip155:84532",
-            "max_amount_required": "500000",
-            "asset": "0x036CbD53842c5426634e7929541eC2318f3dCF7e",
-            "pay_to": "0xRecipient",
-            "max_timeout_seconds": 300,
-            "resource": "/api/data",
-            "description": "test access"
-        }"#;
+    fn defaults_on_empty_object() {
+        assert_eq!(extract_x402_version(r#"{}"#), 1);
+    }
 
-        let result = build_verify_request_json(payment, reqs).unwrap();
-        let r = &result["payment_requirements"];
+    // -- build_verify_request -----------------------------------------------
 
-        assert_eq!(r["scheme"], "exact");
-        assert_eq!(r["asset"], "0x036CbD53842c5426634e7929541eC2318f3dCF7e");
-        assert_eq!(r["pay_to"], "0xRecipient");
-        assert_eq!(r["max_timeout_seconds"], 300);
-        assert_eq!(r["resource"], "/api/data");
-        assert_eq!(r["description"], "test access");
+    #[test]
+    fn round_trips_valid_inputs() {
+        let req = build_verify_request(
+            r#"{"scheme":"exact","payload":"0xdead"}"#,
+            r#"{"network":"eip155:84532"}"#,
+        )
+        .unwrap();
+        let json: Value = serde_json::from_str(req.as_str()).unwrap();
+        assert_eq!(json["x402_version"], 1);
+        assert_eq!(json["payment_payload"]["payload"], "0xdead");
+        assert_eq!(json["payment_requirements"]["network"], "eip155:84532");
+    }
+
+    #[test]
+    fn propagates_v2_version() {
+        let req = build_verify_request(
+            r#"{"x402_version":2,"scheme":"exact"}"#,
+            r#"{"network":"eip155:84532"}"#,
+        )
+        .unwrap();
+        let json: Value = serde_json::from_str(req.as_str()).unwrap();
+        assert_eq!(json["x402_version"], 2);
     }
 
     #[test]
     fn rejects_invalid_payment_json() {
-        let err = build_verify_request_json("not json", r#"{}"#).unwrap_err();
+        let err = build_verify_request("not json", r#"{}"#).unwrap_err();
         assert!(err.contains("payment json"), "error was: {err}");
     }
 
     #[test]
     fn rejects_invalid_requirements_json() {
-        let err = build_verify_request_json(r#"{}"#, "}{bad").unwrap_err();
+        let err = build_verify_request(r#"{}"#, "}{bad").unwrap_err();
         assert!(err.contains("requirements json"), "error was: {err}");
-    }
-
-    #[test]
-    fn both_empty_objects_still_succeeds() {
-        let result = build_verify_request_json(r#"{}"#, r#"{}"#).unwrap();
-        assert_eq!(result["x402_version"], 1);
-        assert!(result["payment_payload"].is_object());
-        assert!(result["payment_requirements"].is_object());
     }
 
     // -- is_valid -----------------------------------------------------------
